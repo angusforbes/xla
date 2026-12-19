@@ -300,12 +300,47 @@ TopKCustomCall CreateTopKCustomCall(HloSortInstruction* sort, const int64_t k,
   return {topk, value_gte, index_gte};
 }
 
+// Returns true if `slice` shares its TopK output stream with another consumer
+// (including another same-index get-tuple-element of a 2-operand sort).
+static bool HasSiblingStreamConsumer(const HloInstruction* slice) {
+  const HloInstruction* operand = slice->operand(0);
+  if (operand->user_count() > 1) {
+    return true;
+  }
+  if (operand->opcode() != HloOpcode::kGetTupleElement) {
+    return false;
+  }
+  return absl::c_any_of(
+      operand->operand(0)->users(), [&](const HloInstruction* user) {
+        if (user == operand) {
+          return false;
+        }
+        return user->opcode() != HloOpcode::kGetTupleElement ||
+               user->tuple_index() == operand->tuple_index();
+      });
+}
+
 absl::Status TopkRewriter::ReplaceSliceWithTopKOutput(
     HloInstruction* slice, HloInstruction* topk_output) {
-  if (ShapeUtil::SameDimensions(slice->shape(), topk_output->shape())) {
+  if (!ShapeUtil::SameDimensions(slice->shape(), topk_output->shape())) {
+    return slice->ReplaceOperandWithDifferentShape(0, topk_output);
+  }
+  if (!slice->has_sharding() || topk_output->has_compatible_sharding(slice)) {
     return slice->ReplaceAllUsesWith(topk_output);
   }
-  return slice->ReplaceOperandWithDifferentShape(0, topk_output);
+  // Mutate `topk_output` in place only when unsharded, unused, and without a
+  // sibling consumer; otherwise isolate on a derived copy whose sharding and
+  // metadata come from `AddInstruction`.
+  const bool can_set_sharding_in_place = !topk_output->has_sharding() &&
+                                         topk_output->IsDead() &&
+                                         !HasSiblingStreamConsumer(slice);
+  if (can_set_sharding_in_place) {
+    topk_output->copy_sharding(slice);
+    return slice->ReplaceAllUsesWith(topk_output);
+  }
+  HloInstruction* copy = slice->AddInstruction(HloInstruction::CreateUnary(
+      slice->shape(), HloOpcode::kCopy, topk_output));
+  return slice->ReplaceAllUsesWith(copy);
 }
 
 absl::StatusOr<HloInstruction*> TopkRewriter::TransformPatternToCustomCall(
