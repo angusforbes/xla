@@ -22,6 +22,7 @@ limitations under the License.
 #include <concepts>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <initializer_list>
 #include <limits>
 #include <memory>
@@ -2145,6 +2146,55 @@ TF_ATTRIBUTE_NOINLINE void MutableLiteralBase::PopulateFromArray(
                              ? GetDynamicSize(dim)
                              : shape().dimensions(dim);
     CHECK_EQ(values.dim(dim), shape_size);
+  }
+  const int64_t num_elements = values.num_elements();
+  if (num_elements == 0) {
+    return;
+  }
+  const Shape& s = shape();
+  if (!s.is_dynamic()) {
+    NativeT* dst = data<NativeT>().data();
+    const NativeT* src = values.data();
+    // `MutableBorrowingLiteral` can alias `values.data()`. Use `std::less` for
+    // total pointer ordering across possibly unrelated allocations.
+    constexpr std::less<const NativeT*> kLess;
+    if (!s.has_layout() || LayoutUtil::IsMonotonicWithDim0Major(s.layout())) {
+      if (dst == src) {
+        return;
+      }
+      if (kLess(src, dst) && kLess(dst, src + num_elements)) {
+        std::copy_backward(src, src + num_elements, dst + num_elements);
+      } else {
+        std::copy_n(src, num_elements, dst);
+      }
+      return;
+    }
+    if (s.dimensions().size() == 2 && s.layout().minor_to_major().size() == 2 &&
+        s.layout().minor_to_major(0) == 0 &&
+        s.layout().minor_to_major(1) == 1) {
+      std::unique_ptr<NativeT[]> snapshot;
+      if (kLess(dst, src + num_elements) && kLess(src, dst + num_elements)) {
+        snapshot = std::make_unique<NativeT[]>(num_elements);
+        std::copy_n(src, num_elements, snapshot.get());
+        src = snapshot.get();
+      }
+      const int64_t rows = values.dim(0);
+      const int64_t cols = values.dim(1);
+      constexpr int64_t kBlock = 32;
+      for (int64_t r0 = 0; r0 < rows; r0 += kBlock) {
+        const int64_t r_end = std::min(r0 + kBlock, rows);
+        for (int64_t c0 = 0; c0 < cols; c0 += kBlock) {
+          const int64_t c_end = std::min(c0 + kBlock, cols);
+          for (int64_t r = r0; r < r_end; ++r) {
+            const NativeT* src_row = src + r * cols;
+            for (int64_t c = c0; c < c_end; ++c) {
+              dst[c * rows + r] = src_row[c];
+            }
+          }
+        }
+      }
+      return;
+    }
   }
   values.Each([this](absl::Span<const int64_t> indices, NativeT value) {
     this->Set(indices, value);
