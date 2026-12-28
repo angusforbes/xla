@@ -40,12 +40,25 @@ class ProfilerCollection : public ProfilerInterface {
 
   absl::Status CollectData(tensorflow::profiler::XSpace* space) override;
 
+  // Collects data from direct children whose Consume() exclusively returned
+  // UNIMPLEMENTED, and appends the first real Consume() failure (or
+  // CollectData() failure, or UNIMPLEMENTED from a child that also returned
+  // OK) to space->errors(). Call at most once after Stop(). Thread-compatible,
+  // matching ProfilerInterface.
+  void CollectNonStreamingData(tensorflow::profiler::XSpace* space);
+
   absl::StatusOr<ConsumeResult> Consume() override;
   absl::Status Serialize(std::any data,
                          tensorflow::profiler::XSpace* space) override;
 
  private:
+  struct ChildConsumeState {
+    bool streamed = false;
+    absl::Status first_error;
+  };
+
   std::vector<std::unique_ptr<ProfilerInterface>> profilers_;
+  std::vector<ChildConsumeState> child_states_;
 };
 
 }  // namespace profiler

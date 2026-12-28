@@ -48,6 +48,8 @@ namespace {
 
 using tensorflow::ProfileOptions;
 using tensorflow::profiler::XSpace;
+
+#if !defined(IS_MOBILE_PLATFORM)
 using ::tsl::profiler::XPlaneBuilder;
 
 ProfileOptions GetOptions(const ProfileOptions& opts) {
@@ -65,6 +67,7 @@ void SetProfileOptionsIntoSpace(const ProfileOptions& options, XSpace* space) {
           tsl::profiler::kEnvProfileOptions)),
       options);
 }
+#endif
 
 };  // namespace
 
@@ -88,16 +91,28 @@ bool ProfilerSession::IsContinuousProfilingEnabled() const {
 #endif
 }
 
-absl::Status ProfilerSession::Stop() {
 #if !defined(IS_MOBILE_PLATFORM)
-  absl::MutexLock l(mutex_);
-  if (profilers_ != nullptr) {
-    auto status = profilers_->Stop();
-    stop_time_ns_ = profiler::GetCurrentTimeNanos();
-    return status;
+void ProfilerSession::StopLocked() {
+  if (stopped_ || profilers_ == nullptr) {
+    return;
   }
+  if (absl::Status status = profilers_->Stop(); !status.ok()) {
+    // Log stop errors rather than returning them (matching CollectDataInternal)
+    // so callers still serialize healthy children after a partial start or stop
+    // failure.
+    LOG(ERROR) << "Profiler session stop failed: " << status;
+  }
+  stop_time_ns_ = profiler::GetCurrentTimeNanos();
+  stopped_ = true;
+}
 #endif
-  return absl::OkStatus();
+
+absl::Status ProfilerSession::Stop() {
+  absl::MutexLock l(mutex_);
+#if !defined(IS_MOBILE_PLATFORM)
+  StopLocked();
+#endif
+  return status_;
 }
 
 std::vector<tensorflow::profiler::XSpace> ProfilerSession::SerializeChunks() {
@@ -108,12 +123,24 @@ std::vector<tensorflow::profiler::XSpace> ProfilerSession::SerializeChunks() {
     profiler_lock_.ReleaseIfActive();
     return spaces;
   }
+  StopLocked();
 
   auto* orchestrator = dynamic_cast<
       profiler::ContinuousProfilerOrchestrator<profiler::ProfilerInterface>*>(
       profilers_.get());
   if (orchestrator != nullptr) {
     spaces = orchestrator->SerializeChunks();
+    if (auto* collection = dynamic_cast<profiler::ProfilerCollection*>(
+            orchestrator->profiler());
+        collection != nullptr) {
+      XSpace tail;
+      XSpace* target = spaces.empty() ? &tail : &spaces.back();
+      collection->CollectNonStreamingData(target);
+      if (spaces.empty() && (!tail.planes().empty() || !tail.errors().empty() ||
+                             !tail.warnings().empty())) {
+        spaces.push_back(std::move(tail));
+      }
+    }
   }
   for (auto& space : spaces) {
     profiler::SetXSpacePidIfNotSet(space, tsl::Env::Default()->GetProcessId());
@@ -130,11 +157,15 @@ std::vector<tensorflow::profiler::XSpace> ProfilerSession::SerializeChunks() {
 #if !defined(IS_MOBILE_PLATFORM)
 absl::Status ProfilerSession::CollectDataInternal(XSpace* space) {
   absl::MutexLock l(mutex_);
-  TF_RETURN_IF_ERROR(status_);
+  if (!status_.ok()) {
+    StopLocked();
+    profilers_.reset();
+    profiler_lock_.ReleaseIfActive();
+    return status_;
+  }
   LOG(INFO) << "Profiler session collecting data.";
   if (profilers_ != nullptr) {
-    profilers_->Stop().IgnoreError();
-    stop_time_ns_ = profiler::GetCurrentTimeNanos();
+    StopLocked();
     profilers_->CollectData(space).IgnoreError();
     profilers_.reset();  // data has been collected.
   }
@@ -150,9 +181,11 @@ absl::Status ProfilerSession::CollectData(XSpace* space) {
   TF_RETURN_IF_ERROR(CollectDataInternal(space));
   profiler::SetXSpacePidIfNotSet(*space, tsl::Env::Default()->GetProcessId());
   profiler::PostProcessSingleHostXSpace(space, start_time_ns_, stop_time_ns_);
-#endif
   SetProfileOptionsIntoSpace(options_, space);
   return absl::OkStatus();
+#else
+  return absl::OkStatus();
+#endif
 }
 
 ProfilerSession::ProfilerSession(const ProfileOptions& options)
@@ -205,7 +238,13 @@ ProfilerSession::ProfilerSession(const ProfileOptions& options)
 
   absl::Status status = profilers_->Start();
   if (options_.raise_error_on_start_failure()) {
+    absl::MutexLock l(mutex_);
     status_ = status;
+    if (!status_.ok()) {
+      StopLocked();
+      profilers_.reset();
+      profiler_lock_.ReleaseIfActive();
+    }
   } else {
     status.IgnoreError();
   }

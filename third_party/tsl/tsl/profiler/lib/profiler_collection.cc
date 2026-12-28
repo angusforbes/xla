@@ -31,7 +31,7 @@ namespace profiler {
 
 ProfilerCollection::ProfilerCollection(
     std::vector<std::unique_ptr<ProfilerInterface>> profilers)
-    : profilers_(std::move(profilers)) {}
+    : profilers_(std::move(profilers)), child_states_(profilers_.size()) {}
 
 absl::Status ProfilerCollection::Start() {
   absl::Status status;
@@ -56,7 +56,21 @@ absl::Status ProfilerCollection::CollectData(
     status.Update(profiler->CollectData(space));
   }
   profilers_.clear();  // data has been collected
+  child_states_.clear();
   return status;
+}
+
+void ProfilerCollection::CollectNonStreamingData(
+    tensorflow::profiler::XSpace* space) {
+  for (size_t i = 0; i < profilers_.size(); ++i) {
+    absl::Status status = child_states_[i].first_error;
+    if (absl::IsUnimplemented(status) && !child_states_[i].streamed) {
+      status = profilers_[i]->CollectData(space);
+    }
+    if (!status.ok()) {
+      space->add_errors(status.ToString());
+    }
+  }
 }
 
 absl::StatusOr<ConsumeResult> ProfilerCollection::Consume() {
@@ -64,16 +78,24 @@ absl::StatusOr<ConsumeResult> ProfilerCollection::Consume() {
   data_vector.reserve(profilers_.size());
   size_t total_estimated_size_bytes = 0;
 
-  for (auto& profiler : profilers_) {
-    auto result = profiler->Consume();
+  for (size_t i = 0; i < profilers_.size(); ++i) {
+    auto result = profilers_[i]->Consume();
     if (result.ok()) {
+      child_states_[i].streamed = true;
       data_vector.push_back(std::move(result->data));
       total_estimated_size_bytes += result->estimated_size_bytes;
     } else if (absl::IsUnimplemented(result.status())) {
+      if (child_states_[i].first_error.ok()) {
+        child_states_[i].first_error = result.status();
+      }
       VLOG(1) << "Profiler consume not implemented: " << result.status();
       data_vector.push_back(std::any());
     } else {
-      LOG(ERROR) << "Profiler consume failed: " << result.status();
+      if (child_states_[i].first_error.ok() ||
+          absl::IsUnimplemented(child_states_[i].first_error)) {
+        LOG(ERROR) << "Profiler consume failed: " << result.status();
+        child_states_[i].first_error = result.status();
+      }
       data_vector.push_back(std::any());
     }
   }

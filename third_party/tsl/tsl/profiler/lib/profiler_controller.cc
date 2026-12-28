@@ -19,6 +19,8 @@ limitations under the License.
 #include <utility>
 
 #include "absl/status/status.h"
+#include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
 #include "tsl/profiler/lib/profiler_interface.h"
 #include "tsl/profiler/protobuf/xplane.pb.h"
 #include "xla/tsl/platform/errors.h"
@@ -26,6 +28,16 @@ limitations under the License.
 
 namespace tsl {
 namespace profiler {
+namespace {
+
+absl::Status AbortedDueToPreviousError(absl::string_view operation,
+                                       const absl::Status& previous_status) {
+  return absl::AbortedError(absl::StrCat(operation,
+                                         " aborted due to previous error (",
+                                         previous_status.message(), ")."));
+}
+
+}  // namespace
 
 ProfilerController::ProfilerController(
     std::unique_ptr<ProfilerInterface> profiler)
@@ -61,7 +73,7 @@ absl::Status ProfilerController::Stop() {
     if (status_.ok()) {
       status = status_ = profiler_->Stop();
     } else {
-      status = errors::Aborted("Previous call returned an error.");
+      status = AbortedDueToPreviousError("Stop", status_);
     }
   } else {
     status = errors::Aborted("Stop called in the wrong order");
@@ -78,7 +90,7 @@ absl::Status ProfilerController::CollectData(
     if (status_.ok()) {
       status = status_ = profiler_->CollectData(space);
     } else {
-      status = errors::Aborted("Previous call returned an error.");
+      status = AbortedDueToPreviousError("CollectData", status_);
     }
   } else {
     status = errors::Aborted("CollectData called in the wrong order.");
@@ -92,7 +104,7 @@ absl::StatusOr<ConsumeResult> ProfilerController::Consume() {
     return absl::AbortedError("Consume called in the wrong order.");
   }
   if (!status_.ok()) {
-    return absl::AbortedError("Previous call returned an error.");
+    return AbortedDueToPreviousError("Consume", status_);
   }
   return profiler_->Consume();
 }
