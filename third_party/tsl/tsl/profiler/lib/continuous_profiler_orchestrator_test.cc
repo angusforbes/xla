@@ -16,22 +16,37 @@ limitations under the License.
 
 #include <any>
 #include <atomic>
+#include <cstdint>
 #include <memory>
+#include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
 #include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/synchronization/notification.h"
+#include "absl/time/clock.h"
 #include "absl/time/time.h"
+#include "tsl/profiler/lib/profiler_collection.h"
+#include "tsl/profiler/lib/profiler_controller.h"
+#include "tsl/profiler/lib/profiler_factory.h"
 #include "tsl/profiler/lib/profiler_interface.h"
+#include "tsl/profiler/lib/profiler_session.h"
+#include "tsl/profiler/protobuf/profiler_options.pb.h"
 #include "tsl/profiler/protobuf/xplane.pb.h"
+#include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/test.h"
+#include "xla/tsl/profiler/utils/time_utils.h"
+#include "xla/tsl/profiler/utils/timestamp_utils.h"
 
 namespace tsl {
 namespace profiler {
 namespace {
 
+using ::absl_testing::StatusIs;
+using ::testing::HasSubstr;
 using ::testing::Pointee;
 using ::testing::Return;
 
@@ -493,6 +508,413 @@ TEST(ContinuousProfilerOrchestratorTest, StopDrainAccounting) {
   EXPECT_EQ(std::any_cast<int>(chunks[0]), 1);
   EXPECT_EQ(std::any_cast<int>(chunks[1]), 2);
 }
+
+struct FakeState {
+  absl::Status start_status = absl::OkStatus();
+  absl::Status stop_status = absl::OkStatus();
+  std::string plane_name;
+  int live_chunk_value = 0;
+  int post_stop_chunk_value = 0;
+  bool block_first_consume = false;
+
+  absl::Notification consume_entered;
+  absl::Notification release_consume;
+  absl::Notification stop_entered;
+  std::atomic<int> consume_calls{0};
+  std::atomic<int> stop_calls{0};
+  std::atomic<bool> in_consume{false};
+  std::atomic<bool> stopped{false};
+  std::atomic<bool> stop_saw_concurrent_consume{false};
+  std::atomic<bool> post_stop_emitted{false};
+};
+
+class FakeStreamingProfiler : public ProfilerInterface {
+ public:
+  explicit FakeStreamingProfiler(std::shared_ptr<FakeState> state)
+      : state_(std::move(state)) {}
+
+  absl::Status Start() override { return state_->start_status; }
+
+  absl::Status Stop() override {
+    if (state_->in_consume.load(std::memory_order_acquire)) {
+      state_->stop_saw_concurrent_consume.store(true,
+                                                std::memory_order_release);
+    }
+    state_->stopped.store(true, std::memory_order_release);
+    if (state_->stop_calls.fetch_add(1, std::memory_order_relaxed) == 0) {
+      state_->stop_entered.Notify();
+    }
+    return state_->stop_status;
+  }
+
+  absl::Status CollectData(tensorflow::profiler::XSpace* space) override {
+    if (!state_->plane_name.empty()) {
+      space->add_planes()->set_name(state_->plane_name);
+    }
+    return absl::OkStatus();
+  }
+
+  absl::StatusOr<ConsumeResult> Consume() override {
+    state_->in_consume.store(true, std::memory_order_release);
+    const int call =
+        state_->consume_calls.fetch_add(1, std::memory_order_relaxed);
+    if (call == 0) {
+      state_->consume_entered.Notify();
+      if (state_->block_first_consume) {
+        state_->release_consume.WaitForNotification();
+      }
+    }
+    state_->in_consume.store(false, std::memory_order_release);
+
+    if (call == 0 && state_->live_chunk_value != 0) {
+      return ConsumeResult{.data = std::any(state_->live_chunk_value),
+                           .estimated_size_bytes = 8};
+    }
+    if (state_->stopped.load(std::memory_order_acquire) &&
+        state_->post_stop_chunk_value != 0 &&
+        !state_->post_stop_emitted.exchange(true, std::memory_order_acq_rel)) {
+      return ConsumeResult{.data = std::any(state_->post_stop_chunk_value),
+                           .estimated_size_bytes = 8};
+    }
+    return absl::OutOfRangeError("idle");
+  }
+
+  absl::Status Serialize(std::any data,
+                         tensorflow::profiler::XSpace* space) override {
+    if (!state_->plane_name.empty()) {
+      space->add_planes()->set_name(state_->plane_name);
+    }
+    return absl::OkStatus();
+  }
+
+ private:
+  std::shared_ptr<FakeState> state_;
+};
+
+tensorflow::ProfileOptions ContinuousOptions(
+    bool raise_error_on_start_failure = false) {
+  tensorflow::ProfileOptions options = ProfilerSession::DefaultOptions();
+  options.set_raise_error_on_start_failure(raise_error_on_start_failure);
+  (*options.mutable_advanced_configuration())["enable_continuous_profiling"]
+      .set_bool_value(true);
+  return options;
+}
+
+bool HasPlane(const std::vector<tensorflow::profiler::XSpace>& spaces,
+              const std::string& name) {
+  for (const auto& space : spaces) {
+    for (const auto& plane : space.planes()) {
+      if (plane.name() == name) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+TEST(ContinuousProfilerOrchestratorTest,
+     StopJoinsIngestionThreadBeforeStoppingProfiler) {
+  auto state = std::make_shared<FakeState>();
+  state->block_first_consume = true;
+  ContinuousProfilerOrchestrator<ProfilerInterface> orchestrator(
+      std::make_unique<FakeStreamingProfiler>(state));
+
+  ASSERT_OK(orchestrator.Start());
+  state->consume_entered.WaitForNotification();
+
+  absl::Status stop_status;
+  std::unique_ptr<tsl::Thread> stop_thread(tsl::Env::Default()->StartThread(
+      tsl::ThreadOptions{}, "StopCaller",
+      [&]() { stop_status = orchestrator.Stop(); }));
+  EXPECT_FALSE(state->stop_entered.WaitForNotificationWithTimeout(
+      absl::Milliseconds(50)));
+
+  state->release_consume.Notify();
+  stop_thread.reset();
+
+  EXPECT_OK(stop_status);
+  EXPECT_EQ(state->stop_calls.load(std::memory_order_relaxed), 1);
+  EXPECT_FALSE(
+      state->stop_saw_concurrent_consume.load(std::memory_order_acquire));
+}
+
+TEST(ContinuousProfilerOrchestratorTest,
+     StopDrainsOnceOnUnstartedRepeatedAndFailedStop) {
+  auto state = std::make_shared<FakeState>();
+  state->live_chunk_value = 1;
+  ContinuousProfilerOrchestrator<ProfilerInterface> orchestrator(
+      std::make_unique<FakeStreamingProfiler>(state));
+
+  EXPECT_OK(orchestrator.Stop());
+  EXPECT_EQ(state->stop_calls.load(std::memory_order_relaxed), 0);
+  EXPECT_EQ(state->consume_calls.load(std::memory_order_relaxed), 0);
+
+  ASSERT_OK(orchestrator.Start());
+  state->consume_entered.WaitForNotification();
+  EXPECT_OK(orchestrator.Stop());
+  const int calls_after_first_stop =
+      state->consume_calls.load(std::memory_order_relaxed);
+  EXPECT_OK(orchestrator.Stop());
+  EXPECT_EQ(state->stop_calls.load(std::memory_order_relaxed), 1);
+  EXPECT_EQ(state->consume_calls.load(std::memory_order_relaxed),
+            calls_after_first_stop);
+
+  auto failing_stop = std::make_shared<FakeState>();
+  failing_stop->stop_status = absl::InternalError("stop failed");
+  failing_stop->post_stop_chunk_value = 7;
+  ContinuousProfilerOrchestrator<ProfilerInterface> failing_orchestrator(
+      std::make_unique<FakeStreamingProfiler>(failing_stop));
+
+  ASSERT_OK(failing_orchestrator.Start());
+  failing_stop->consume_entered.WaitForNotification();
+  EXPECT_THAT(failing_orchestrator.Stop(),
+              StatusIs(absl::StatusCode::kInternal));
+  std::vector<std::any> chunks = failing_orchestrator.PopBuffer();
+  ASSERT_EQ(chunks.size(), 1);
+  EXPECT_EQ(std::any_cast<int>(chunks[0]), 7);
+
+  EXPECT_OK(failing_orchestrator.Stop());
+  EXPECT_TRUE(failing_orchestrator.PopBuffer().empty());
+}
+
+TEST(ContinuousProfilerOrchestratorTest,
+     PartialStartPollsHealthyChildAndDestructorJoinsBeforeStop) {
+  auto failing = std::make_shared<FakeState>();
+  failing->start_status = absl::InternalError("child failed");
+  auto healthy = std::make_shared<FakeState>();
+  healthy->live_chunk_value = 42;
+
+  std::vector<std::unique_ptr<ProfilerInterface>> children;
+  children.push_back(std::make_unique<ProfilerController>(
+      std::make_unique<FakeStreamingProfiler>(failing)));
+  children.push_back(std::make_unique<ProfilerController>(
+      std::make_unique<FakeStreamingProfiler>(healthy)));
+  ContinuousProfilerOrchestrator<ProfilerInterface> orchestrator(
+      std::make_unique<ProfilerCollection>(std::move(children)));
+
+  EXPECT_THAT(orchestrator.Start(), StatusIs(absl::StatusCode::kInternal));
+  healthy->consume_entered.WaitForNotification();
+  EXPECT_THAT(orchestrator.Stop(), StatusIs(absl::StatusCode::kAborted));
+  EXPECT_EQ(failing->stop_calls.load(std::memory_order_relaxed), 0);
+  EXPECT_EQ(failing->consume_calls.load(std::memory_order_relaxed), 0);
+
+  std::vector<std::any> chunks = orchestrator.PopBuffer();
+  ASSERT_FALSE(chunks.empty());
+  const auto* slots = std::any_cast<std::vector<std::any>>(&chunks[0]);
+  ASSERT_NE(slots, nullptr);
+  ASSERT_EQ(slots->size(), 2);
+  EXPECT_FALSE((*slots)[0].has_value());
+  ASSERT_TRUE((*slots)[1].has_value());
+  EXPECT_EQ(std::any_cast<int>((*slots)[1]), 42);
+
+  auto failing_dtor = std::make_shared<FakeState>();
+  failing_dtor->start_status = absl::InternalError("child failed");
+  auto healthy_dtor = std::make_shared<FakeState>();
+  healthy_dtor->block_first_consume = true;
+
+  std::vector<std::unique_ptr<ProfilerInterface>> dtor_children;
+  dtor_children.push_back(std::make_unique<ProfilerController>(
+      std::make_unique<FakeStreamingProfiler>(failing_dtor)));
+  dtor_children.push_back(std::make_unique<ProfilerController>(
+      std::make_unique<FakeStreamingProfiler>(healthy_dtor)));
+  auto dtor_orchestrator =
+      std::make_unique<ContinuousProfilerOrchestrator<ProfilerInterface>>(
+          std::make_unique<ProfilerCollection>(std::move(dtor_children)));
+
+  EXPECT_THAT(dtor_orchestrator->Start(),
+              StatusIs(absl::StatusCode::kInternal));
+  healthy_dtor->consume_entered.WaitForNotification();
+
+  std::unique_ptr<tsl::Thread> destroy_thread(tsl::Env::Default()->StartThread(
+      tsl::ThreadOptions{}, "DestroyOrchestrator",
+      [&]() { dtor_orchestrator.reset(); }));
+  EXPECT_FALSE(healthy_dtor->stop_entered.WaitForNotificationWithTimeout(
+      absl::Milliseconds(50)));
+
+  healthy_dtor->release_consume.Notify();
+  destroy_thread.reset();
+  EXPECT_EQ(healthy_dtor->stop_calls.load(std::memory_order_relaxed), 1);
+  EXPECT_FALSE(healthy_dtor->stop_saw_concurrent_consume.load(
+      std::memory_order_acquire));
+  EXPECT_EQ(failing_dtor->stop_calls.load(std::memory_order_relaxed), 0);
+}
+
+#if !defined(IS_MOBILE_PLATFORM)
+class ContinuousProfilerSessionTest : public ::testing::Test {
+ protected:
+  void SetUp() override { ClearRegisteredProfilersForTest(); }
+  void TearDown() override { ClearRegisteredProfilersForTest(); }
+};
+
+TEST_F(ContinuousProfilerSessionTest,
+       PartialStartKeepsHealthyChunksAndStrictStartCleansUp) {
+  auto failing = std::make_shared<FakeState>();
+  failing->start_status = absl::InternalError("child start failed");
+  auto healthy = std::make_shared<FakeState>();
+  healthy->live_chunk_value = 1;
+  healthy->plane_name = "healthy_events";
+
+  RegisterProfilerFactory([failing](const tensorflow::ProfileOptions&) {
+    return std::make_unique<FakeStreamingProfiler>(failing);
+  });
+  RegisterProfilerFactory([healthy](const tensorflow::ProfileOptions&) {
+    return std::make_unique<FakeStreamingProfiler>(healthy);
+  });
+
+  auto session = ProfilerSession::Create(ContinuousOptions());
+  ASSERT_OK(session->Status());
+  healthy->consume_entered.WaitForNotification();
+  EXPECT_OK(session->Stop());
+  EXPECT_TRUE(HasPlane(session->SerializeChunks(), "healthy_events"));
+
+  ClearRegisteredProfilersForTest();
+  auto strict_failing = std::make_shared<FakeState>();
+  strict_failing->start_status = absl::InternalError("strict start failed");
+  auto strict_healthy = std::make_shared<FakeState>();
+  RegisterProfilerFactory([strict_failing](const tensorflow::ProfileOptions&) {
+    return std::make_unique<FakeStreamingProfiler>(strict_failing);
+  });
+  RegisterProfilerFactory([strict_healthy](const tensorflow::ProfileOptions&) {
+    return std::make_unique<FakeStreamingProfiler>(strict_healthy);
+  });
+
+  auto strict_session = ProfilerSession::Create(
+      ContinuousOptions(/*raise_error_on_start_failure=*/true));
+  EXPECT_THAT(
+      strict_session->Status(),
+      StatusIs(absl::StatusCode::kInternal, HasSubstr("strict start failed")));
+  EXPECT_EQ(strict_healthy->stop_calls.load(std::memory_order_relaxed), 1);
+  EXPECT_EQ(strict_failing->stop_calls.load(std::memory_order_relaxed), 0);
+  EXPECT_EQ(strict_failing->consume_calls.load(std::memory_order_relaxed), 0);
+  EXPECT_THAT(
+      strict_session->Stop(),
+      StatusIs(absl::StatusCode::kInternal, HasSubstr("strict start failed")));
+
+  tensorflow::profiler::XSpace space;
+  EXPECT_THAT(
+      strict_session->CollectData(&space),
+      StatusIs(absl::StatusCode::kInternal, HasSubstr("strict start failed")));
+
+  // While the failed session object stays alive, a new session acquires lock.
+  ClearRegisteredProfilersForTest();
+  auto next_session =
+      ProfilerSession::Create(ProfilerSession::DefaultOptions());
+  EXPECT_OK(next_session->Status());
+}
+
+TEST_F(ContinuousProfilerSessionTest,
+       OverlappingSessionDoesNotReleaseActiveLock) {
+  auto state = std::make_shared<FakeState>();
+  RegisterProfilerFactory([state](const tensorflow::ProfileOptions&) {
+    return std::make_unique<FakeStreamingProfiler>(state);
+  });
+
+  auto first = ProfilerSession::Create(ContinuousOptions());
+  ASSERT_OK(first->Status());
+
+  auto second = ProfilerSession::Create(ContinuousOptions());
+  EXPECT_THAT(second->Status(), StatusIs(absl::StatusCode::kAlreadyExists));
+  EXPECT_THAT(second->Stop(), StatusIs(absl::StatusCode::kAlreadyExists));
+  EXPECT_TRUE(second->SerializeChunks().empty());
+
+  auto third = ProfilerSession::Create(ContinuousOptions());
+  EXPECT_THAT(third->Status(), StatusIs(absl::StatusCode::kAlreadyExists));
+
+  EXPECT_OK(first->Stop());
+  (void)first->SerializeChunks();
+
+  auto fourth = ProfilerSession::Create(ContinuousOptions());
+  EXPECT_OK(fourth->Status());
+  EXPECT_OK(fourth->Stop());
+}
+
+TEST_F(ContinuousProfilerSessionTest, RepeatedStopPreservesFirstStopTimestamp) {
+  auto cont_state = std::make_shared<FakeState>();
+  cont_state->post_stop_chunk_value = 1;
+  cont_state->plane_name = "post_stop_only";
+  RegisterProfilerFactory([cont_state](const tensorflow::ProfileOptions&) {
+    return std::make_unique<FakeStreamingProfiler>(cont_state);
+  });
+
+  auto cont_session = ProfilerSession::Create(ContinuousOptions());
+  ASSERT_OK(cont_session->Status());
+  ASSERT_OK(cont_session->Stop());
+  const uint64_t after_cont_stop_ns = GetCurrentTimeNanos();
+  absl::SleepFor(absl::Milliseconds(2));
+  EXPECT_OK(cont_session->Stop());
+
+  std::vector<tensorflow::profiler::XSpace> spaces =
+      cont_session->SerializeChunks();
+  ASSERT_FALSE(spaces.empty());
+  EXPECT_TRUE(HasPlane(spaces, "post_stop_only"));
+  for (const auto& space : spaces) {
+    std::optional<std::pair<uint64_t, uint64_t>> timestamps =
+        GetSessionTimestamps(space);
+    ASSERT_TRUE(timestamps.has_value());
+    EXPECT_GT(timestamps->first, 0);
+    EXPECT_GE(timestamps->second, timestamps->first);
+    EXPECT_LE(timestamps->second, after_cont_stop_ns);
+  }
+
+  ClearRegisteredProfilersForTest();
+  auto oneshot_state = std::make_shared<FakeState>();
+  oneshot_state->plane_name = "one_shot_only";
+  RegisterProfilerFactory([oneshot_state](const tensorflow::ProfileOptions&) {
+    return std::make_unique<FakeStreamingProfiler>(oneshot_state);
+  });
+
+  auto oneshot = ProfilerSession::Create(ProfilerSession::DefaultOptions());
+  ASSERT_OK(oneshot->Status());
+  ASSERT_OK(oneshot->Stop());
+  const uint64_t after_oneshot_stop_ns = GetCurrentTimeNanos();
+  absl::SleepFor(absl::Milliseconds(2));
+  EXPECT_OK(oneshot->Stop());
+
+  tensorflow::profiler::XSpace space;
+  ASSERT_OK(oneshot->CollectData(&space));
+  std::optional<std::pair<uint64_t, uint64_t>> timestamps =
+      GetSessionTimestamps(space);
+  ASSERT_TRUE(timestamps.has_value());
+  EXPECT_GT(timestamps->first, 0);
+  EXPECT_GE(timestamps->second, timestamps->first);
+  EXPECT_LE(timestamps->second, after_oneshot_stop_ns);
+}
+
+TEST_F(ContinuousProfilerSessionTest,
+       SerializeChunksStopsLiveSessionBeforeSerializing) {
+  auto state = std::make_shared<FakeState>();
+  state->block_first_consume = true;
+  state->post_stop_chunk_value = 1;
+  state->plane_name = "final_chunk";
+  RegisterProfilerFactory([state](const tensorflow::ProfileOptions&) {
+    return std::make_unique<FakeStreamingProfiler>(state);
+  });
+
+  auto session = ProfilerSession::Create(ContinuousOptions());
+  ASSERT_OK(session->Status());
+  state->consume_entered.WaitForNotification();
+
+  std::vector<tensorflow::profiler::XSpace> spaces;
+  std::unique_ptr<tsl::Thread> serialize_thread(
+      tsl::Env::Default()->StartThread(
+          tsl::ThreadOptions{}, "SerializeCaller",
+          [&]() { spaces = session->SerializeChunks(); }));
+  EXPECT_FALSE(state->stop_entered.WaitForNotificationWithTimeout(
+      absl::Milliseconds(50)));
+
+  state->release_consume.Notify();
+  serialize_thread.reset();
+
+  EXPECT_FALSE(
+      state->stop_saw_concurrent_consume.load(std::memory_order_acquire));
+  EXPECT_TRUE(HasPlane(spaces, "final_chunk"));
+
+  ClearRegisteredProfilersForTest();
+  auto next_session =
+      ProfilerSession::Create(ProfilerSession::DefaultOptions());
+  EXPECT_OK(next_session->Status());
+}
+#endif
 
 }  // namespace
 }  // namespace profiler

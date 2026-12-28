@@ -32,7 +32,6 @@ limitations under the License.
 #include "tsl/profiler/lib/profiler_interface.h"
 #include "tsl/profiler/protobuf/xplane.pb.h"
 #include "xla/tsl/platform/env.h"
-#include "xla/tsl/platform/errors.h"  // IWYU pragma: keep
 #include "xla/tsl/platform/logging.h"
 
 namespace tsl {
@@ -47,6 +46,11 @@ struct DrainedBuffer {
   uint64_t cumulative_dropped_bytes = 0;
 };
 
+// Wraps a profiler (typically a ProfilerCollection of per-child
+// ProfilerControllers) to poll Consume() on a background thread into a bounded
+// FIFO buffer. Callers must serialize Start() and Stop(), and collections with
+// partial Start() failures must wrap children in per-child ProfilerControllers
+// so failed children are guarded against subsequent Consume() and Stop().
 template <typename ProfilerType>
 class ContinuousProfilerOrchestrator : public ProfilerInterface {
  public:
@@ -62,9 +66,17 @@ class ContinuousProfilerOrchestrator : public ProfilerInterface {
         is_running_(false),
         polling_interval_(kDefaultPollingInterval) {}
 
-  ~ContinuousProfilerOrchestrator() override { StopInternal().IgnoreError(); }
+  ~ContinuousProfilerOrchestrator() override {
+    if (StopPolling()) {
+      profiler_->Stop().IgnoreError();
+    }
+  }
 
-  // Starts profiling and spawns background thread.
+  // Starts profiling and spawns the background ingestion thread. Even when
+  // profiler_->Start() returns a non-OK status, the thread starts so
+  // best-effort callers can keep draining healthy children; it stays alive
+  // until Stop() or destruction, assuming per-child controllers guard any
+  // failed child against Consume() and Stop().
   absl::Status Start() override {
     {
       absl::MutexLock lock(mutex_);
@@ -73,7 +85,7 @@ class ContinuousProfilerOrchestrator : public ProfilerInterface {
             "ContinuousProfilerOrchestrator already started");
       }
     }
-    TF_RETURN_IF_ERROR(profiler_->Start());
+    absl::Status start_status = profiler_->Start();
 
     {
       absl::MutexLock lock(mutex_);
@@ -83,12 +95,15 @@ class ContinuousProfilerOrchestrator : public ProfilerInterface {
         std::unique_ptr<tsl::Thread>(tsl::Env::Default()->StartThread(
             tsl::ThreadOptions{}, "ContinuousProfilerIngestion",
             [this]() { IngestionLoop(); }));
-    return absl::OkStatus();
+    return start_status;
   }
 
-  // Stops background thread and profiling.
+  // Stops the background thread and profiling, running a single final Consume()
+  // drain when transitioning from running to stopped. Callers must serialize
+  // Start() and Stop() calls.
   absl::Status Stop() override {
-    absl::Status status = StopInternal();
+    if (!StopPolling()) return absl::OkStatus();
+    absl::Status status = profiler_->Stop();
     absl::StatusOr<ConsumeResult> result = profiler_->Consume();
     if (result.ok()) {
       absl::MutexLock lock(mutex_);
@@ -246,16 +261,17 @@ class ContinuousProfilerOrchestrator : public ProfilerInterface {
     }
   }
 
-  absl::Status StopInternal() {
+  bool StopPolling() {
     {
       absl::MutexLock lock(mutex_);
-      if (!is_running_) return absl::OkStatus();
+      if (!is_running_) return false;
       is_running_ = false;
       cv_.SignalAll();
     }
-    absl::Status status = profiler_->Stop();
+    // Join before calling Stop() so Consume() never races Stop() on a
+    // thread-compatible profiler.
     ingestion_thread_.reset();
-    return status;
+    return true;
   }
 
   void AdjustIntervalLocked(size_t chunk_size_bytes)

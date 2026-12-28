@@ -19,6 +19,7 @@ limitations under the License.
 #include <memory>
 #include <vector>
 
+#include "absl/base/thread_annotations.h"
 #include "absl/status/status.h"
 #include "absl/synchronization/mutex.h"
 #include "tsl/platform/thread_annotations.h"
@@ -64,8 +65,15 @@ class ProfilerSession {
   absl::Status CollectData(tensorflow::profiler::XSpace* space)
       TF_LOCKS_EXCLUDED(mutex_);
 
+  // Stops profiling. Idempotent: repeated calls preserve the first stop
+  // timestamp and return status_. Per-profiler stop errors are logged rather
+  // than returned (matching CollectData()), returning any session creation
+  // error so callers still proceed to SerializeChunks() on partial failures.
   absl::Status Stop() TF_LOCKS_EXCLUDED(mutex_);
 
+  // Continuous-profiling-only terminal drain: stops the session if not already
+  // stopped, serializes buffered chunks, and releases the profiler lock.
+  // Returns empty for non-continuous sessions (still releasing the session).
   std::vector<tensorflow::profiler::XSpace> SerializeChunks()
       TF_LOCKS_EXCLUDED(mutex_);
 
@@ -80,6 +88,9 @@ class ProfilerSession {
   ProfilerSession& operator=(const ProfilerSession&) = delete;
 
 #if !defined(IS_MOBILE_PLATFORM)
+  // Stops profilers_ once and records stop_time_ns_.
+  void StopLocked() ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+
   // Collects profile data into XSpace without post-processsing.
   absl::Status CollectDataInternal(tensorflow::profiler::XSpace* space);
 
@@ -87,8 +98,9 @@ class ProfilerSession {
 
   std::unique_ptr<profiler::ProfilerInterface> profilers_ TF_GUARDED_BY(mutex_);
 
-  uint64_t start_time_ns_;
-  uint64_t stop_time_ns_;
+  bool stopped_ ABSL_GUARDED_BY(mutex_) = false;
+  uint64_t start_time_ns_ = 0;
+  uint64_t stop_time_ns_ = 0;
   tensorflow::ProfileOptions options_;
 #endif
   absl::Status status_ TF_GUARDED_BY(mutex_);
