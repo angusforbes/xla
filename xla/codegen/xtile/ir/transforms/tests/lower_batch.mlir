@@ -313,12 +313,13 @@ func.func @index_cast_to_i1() -> tensor<4xi1> {
 // -----
 
 func.func @batched_index_from_elements_unsupported() -> tensor<4xi32> {
-  %c0 = arith.constant 0 : i32
   %0 = xtile.batch () sizes = [4] : () -> (tensor<4xi32>) {
   ^bb0(%iv: index):
     // expected-error@+1 {{unsupported op inside xtile.batch: tensor.from_elements}}
     %t = tensor.from_elements %iv : tensor<index>
-    xtile.yield %c0 : i32
+    %e = tensor.extract %t[] : tensor<index>
+    %i = arith.index_cast %e : index to i32
+    xtile.yield %i : i32
   }
   return %0 : tensor<4xi32>
 }
@@ -651,3 +652,221 @@ func.func @slice_inside_batch(%x: tensor<4x2x8xi32>) -> tensor<4x1x8xi32> {
 // CHECK: %[[S:.*]] = stablehlo.slice %[[X]] [0:4, 1:2, 0:8]
 // CHECK-SAME: : (tensor<4x2x8xi32>) -> tensor<4x1x8xi32>
 // CHECK: return %[[S]]
+
+// -----
+
+func.func @index_cmpi_batched(%idx: tensor<4xi32>, %limit: index)
+    -> (tensor<4xi1>, tensor<4xi1>) {
+  %0, %1 = xtile.batch (%idx) sizes = [4]
+      : (tensor<4xi32>) -> (tensor<4xi1>, tensor<4xi1>) {
+  ^bb0(%iv: index, %i: i32):
+    %ii = arith.index_cast %i : i32 to index
+    %c0 = arith.cmpi slt, %ii, %limit : index
+    %c1 = arith.cmpi ult, %iv, %ii : index
+    xtile.yield %c0, %c1 : i1, i1
+  }
+  return %0, %1 : tensor<4xi1>, tensor<4xi1>
+}
+// CHECK-LABEL: @index_cmpi_batched
+// CHECK-SAME: (%[[IDX:.*]]: tensor<4xi32>, %[[LIM:.*]]: index)
+// CHECK-NOT: xtile.batch
+// CHECK: %[[EXT0:.*]] = arith.extsi %[[IDX]] : tensor<4xi32> to tensor<4xi64>
+// CHECK: %[[LIM64:.*]] = arith.index_cast %[[LIM]] : index to i64
+// CHECK: %[[CMP0:.*]] = arith.cmpi slt, %[[EXT0]], %{{.*}} : tensor<4xi64>
+// CHECK: %[[IOTA:.*]] = stablehlo.iota dim = 0 : tensor<4xi32>
+// CHECK: %[[IV64:.*]] = arith.extsi %[[IOTA]] : tensor<4xi32> to tensor<4xi64>
+// CHECK: %[[EXT1:.*]] = arith.extsi %[[IDX]] : tensor<4xi32> to tensor<4xi64>
+// CHECK: %[[CMP1:.*]] = arith.cmpi ult, %[[IV64]], %[[EXT1]] : tensor<4xi64>
+// CHECK: return %[[CMP0]], %[[CMP1]] : tensor<4xi1>, tensor<4xi1>
+
+// -----
+
+func.func @scf_for_uniform_bounds(
+    %idx: tensor<4xi32>, %src: memref<8x16xf32>, %ub: index)
+    -> tensor<4x1x1xf32> {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %init = arith.constant dense<0.0> : tensor<1x1xf32>
+  %0 = xtile.batch (%idx) sizes = [4] : (tensor<4xi32>) -> (tensor<4x1x1xf32>) {
+  ^bb0(%iv: index, %i: i32):
+    %ii = arith.index_cast %i : i32 to index
+    %loop = scf.for %k = %c0 to %ub step %c1 iter_args(%acc = %init)
+        -> (tensor<1x1xf32>) {
+      %k1 = arith.addi %k, %c1 : index
+      %tile = xtile.extract %src[%k1, %ii][1, 1][1, 1]
+        : memref<8x16xf32> -> tensor<1x1xf32>
+      %sum = arith.addf %acc, %tile : tensor<1x1xf32>
+      scf.yield %sum : tensor<1x1xf32>
+    }
+    xtile.yield %loop : tensor<1x1xf32>
+  }
+  return %0 : tensor<4x1x1xf32>
+}
+// CHECK-LABEL: @scf_for_uniform_bounds
+// CHECK-SAME: (%[[IDX:.*]]: tensor<4xi32>, %[[SRC:.*]]: memref<8x16xf32>,
+// CHECK-SAME: %[[UB:.*]]: index)
+// CHECK-NOT: xtile.batch
+// CHECK: %[[C0:.*]] = arith.constant 0 : index
+// CHECK: %[[C1:.*]] = arith.constant 1 : index
+// CHECK: %[[INIT:.*]] = arith.constant dense<0.000000e+00> : tensor<1x1xf32>
+// CHECK: %[[BINIT:.*]] = stablehlo.broadcast_in_dim %[[INIT]], dims = [1, 2]
+// CHECK-SAME: (tensor<1x1xf32>) -> tensor<4x1x1xf32>
+// CHECK: %[[FOR:.*]] = scf.for %[[K:.*]] = %[[C0]] to %[[UB]] step %[[C1]]
+// CHECK-SAME: iter_args(%[[ACC:.*]] = %[[BINIT]]) -> (tensor<4x1x1xf32>)
+// CHECK: %[[K1:.*]] = arith.addi %[[K]], %[[C1]] : index
+// CHECK: %[[G:.*]] = xtile.gather %[[SRC]][%[[K1]], %[[IDX]]
+// CHECK-SAME: : index, tensor<4xi32>]
+// CHECK-SAME: batch_bounds = [4], index_batch_dims = [0]
+// CHECK-SAME: memref<8x16xf32> -> tensor<4x1x1xf32>
+// CHECK: %[[SUM:.*]] = arith.addf %[[ACC]], %[[G]] : tensor<4x1x1xf32>
+// CHECK: scf.yield %[[SUM]] : tensor<4x1x1xf32>
+// CHECK: return %[[FOR]] : tensor<4x1x1xf32>
+
+// -----
+
+func.func @scf_for_batched_bounds_rejected() -> tensor<4xf32> {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %z = arith.constant 0.0 : f32
+  %0 = xtile.batch () sizes = [4] : () -> (tensor<4xf32>) {
+  ^bb0(%iv: index):
+    // expected-error@+1 {{scf.for with batch-varying bounds inside xtile.batch is unsupported}}
+    %r = scf.for %k = %c0 to %iv step %c1 iter_args(%acc = %z) -> (f32) {
+      scf.yield %acc : f32
+    }
+    xtile.yield %r : f32
+  }
+  return %0 : tensor<4xf32>
+}
+
+// -----
+
+func.func @scf_for_index_iter_arg_rejected() -> tensor<4xi32> {
+  %c0 = arith.constant 0 : index
+  %c1 = arith.constant 1 : index
+  %c2 = arith.constant 2 : index
+  %0 = xtile.batch () sizes = [4] : () -> (tensor<4xi32>) {
+  ^bb0(%iv: index):
+    // expected-error@+1 {{scf.for with index-typed iter_arg inside xtile.batch is unsupported}}
+    %r = scf.for %k = %c0 to %c2 step %c1 iter_args(%acc = %iv) -> (index) {
+      scf.yield %acc : index
+    }
+    %i = arith.index_cast %r : index to i32
+    xtile.yield %i : i32
+  }
+  return %0 : tensor<4xi32>
+}
+
+// -----
+
+func.func @scf_if_uniform_cond(%x: tensor<4x2xf32>, %cond: i1)
+    -> tensor<4x2xf32> {
+  %fallback = arith.constant dense<1.0> : tensor<2xf32>
+  %0 = xtile.batch (%x) sizes = [4] : (tensor<4x2xf32>) -> (tensor<4x2xf32>) {
+  ^bb0(%iv: index, %row: tensor<2xf32>):
+    %r = scf.if %cond -> (tensor<2xf32>) {
+      %neg = arith.negf %row : tensor<2xf32>
+      scf.yield %neg : tensor<2xf32>
+    } else {
+      scf.yield %fallback : tensor<2xf32>
+    }
+    xtile.yield %r : tensor<2xf32>
+  }
+  return %0 : tensor<4x2xf32>
+}
+// CHECK-LABEL: @scf_if_uniform_cond
+// CHECK-SAME: (%[[X:.*]]: tensor<4x2xf32>, %[[COND:.*]]: i1)
+// CHECK-NOT: xtile.batch
+// CHECK: %[[FB:.*]] = arith.constant dense<1.000000e+00> : tensor<2xf32>
+// CHECK: %[[IF:.*]] = scf.if %[[COND]] -> (tensor<4x2xf32>)
+// CHECK: %[[NEG:.*]] = arith.negf %[[X]] : tensor<4x2xf32>
+// CHECK: scf.yield %[[NEG]] : tensor<4x2xf32>
+// CHECK: } else {
+// CHECK: %[[BFB:.*]] = stablehlo.broadcast_in_dim %[[FB]], dims = [1]
+// CHECK-SAME: (tensor<2xf32>) -> tensor<4x2xf32>
+// CHECK: scf.yield %[[BFB]] : tensor<4x2xf32>
+// CHECK: return %[[IF]] : tensor<4x2xf32>
+
+// -----
+
+func.func @scf_if_batched_cond_predicated(
+    %idx: tensor<4xi32>, %a: memref<8xf32>, %b: memref<8xf32>)
+    -> tensor<4x1xf32> {
+  %c8 = arith.constant 8 : index
+  %0 = xtile.batch (%idx) sizes = [4] : (tensor<4xi32>) -> (tensor<4x1xf32>) {
+  ^bb0(%iv: index, %i: i32):
+    %ii = arith.index_cast %i : i32 to index
+    %cond = arith.cmpi slt, %ii, %c8 : index
+    %r = scf.if %cond -> (tensor<1xf32>) {
+      %ta = xtile.extract %a[%ii][1][1] : memref<8xf32> -> tensor<1xf32>
+      scf.yield %ta : tensor<1xf32>
+    } else {
+      %off = arith.subi %ii, %c8 : index
+      %tb = xtile.extract %b[%off][1][1] : memref<8xf32> -> tensor<1xf32>
+      scf.yield %tb : tensor<1xf32>
+    }
+    xtile.yield %r : tensor<1xf32>
+  }
+  return %0 : tensor<4x1xf32>
+}
+// CHECK-LABEL: @scf_if_batched_cond_predicated
+// CHECK-SAME: (%[[IDX:.*]]: tensor<4xi32>, %[[A:.*]]: memref<8xf32>,
+// CHECK-SAME: %[[B:.*]]: memref<8xf32>)
+// CHECK-NOT: xtile.batch
+// CHECK-NOT: scf.if
+// CHECK: %[[CMP:.*]] = arith.cmpi slt, %{{.*}}, %{{.*}} : tensor<4xi64>
+// CHECK: %[[GA:.*]] = xtile.gather %[[A]][%[[IDX]] : tensor<4xi32>]
+// CHECK: %[[GB:.*]] = xtile.gather %[[B]][%{{.*}} : tensor<4xi64>]
+// CHECK: %[[BCOND:.*]] = stablehlo.broadcast_in_dim %[[CMP]], dims = [0]
+// CHECK-SAME: (tensor<4xi1>) -> tensor<4x1xi1>
+// CHECK: %[[SEL:.*]] = arith.select %[[BCOND]], %[[GA]], %[[GB]]
+// CHECK-SAME: tensor<4x1xi1>, tensor<4x1xf32>
+// CHECK: return %[[SEL]] : tensor<4x1xf32>
+
+// -----
+
+func.func @scf_if_batched_cond_trapping_div_rejected(
+    %p: tensor<4xi1>, %x: tensor<4xi32>, %y: tensor<4xi32>) -> tensor<4xi32> {
+  %c0 = arith.constant 0 : i32
+  %0 = xtile.batch (%p, %x, %y) sizes = [4]
+      : (tensor<4xi1>, tensor<4xi32>, tensor<4xi32>) -> (tensor<4xi32>) {
+  ^bb0(%iv: index, %cond: i1, %a: i32, %b: i32):
+    // expected-error@+1 {{scf.if with batch-varying condition and potentially trapping op inside xtile.batch is unsupported}}
+    %r = scf.if %cond -> (i32) {
+      %q = arith.divsi %a, %b : i32
+      scf.yield %q : i32
+    } else {
+      scf.yield %c0 : i32
+    }
+    xtile.yield %r : i32
+  }
+  return %0 : tensor<4xi32>
+}
+// -----
+
+func.func @scf_if_batched_cond_2d(
+    %p: tensor<2x4xi1>, %a: tensor<2x4x2xf32>, %b: tensor<2x4x2xf32>)
+    -> tensor<2x4x2xf32> {
+  %0 = xtile.batch(%p, %a, %b) sizes = [2, 3]
+      : (tensor<2x4xi1>, tensor<2x4x2xf32>, tensor<2x4x2xf32>)
+      -> tensor<2x4x2xf32> {
+  ^bb0(%iv0: index, %iv1: index, %cond: i1, %ta: tensor<2xf32>, %tb: tensor<2xf32>):
+    %r = scf.if %cond -> (tensor<2xf32>) {
+      scf.yield %ta : tensor<2xf32>
+    } else {
+      scf.yield %tb : tensor<2xf32>
+    }
+    xtile.yield %r : tensor<2xf32>
+  }
+  return %0 : tensor<2x4x2xf32>
+}
+// CHECK-LABEL: @scf_if_batched_cond_2d
+// CHECK-SAME: (%[[P:[^:]+]]: tensor<2x4xi1>, %[[A:[^:]+]]: tensor<2x4x2xf32>,
+// CHECK-SAME: %[[B:[^:]+]]: tensor<2x4x2xf32>)
+// CHECK-NOT: xtile.batch
+// CHECK-NOT: scf.if
+// CHECK: %[[BP:.*]] = stablehlo.broadcast_in_dim %[[P]], dims = [0, 1]
+// CHECK-SAME: (tensor<2x4xi1>) -> tensor<2x4x2xi1>
+// CHECK: %[[SEL:.*]] = arith.select %[[BP]], %[[A]], %[[B]]
+// CHECK-SAME: tensor<2x4x2xi1>, tensor<2x4x2xf32>
+// CHECK: return %[[SEL]] : tensor<2x4x2xf32>
