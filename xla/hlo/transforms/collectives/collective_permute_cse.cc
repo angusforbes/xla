@@ -101,21 +101,51 @@ struct PermuteWindow {
   }
 };
 
-static PermuteWindow ResolveWindow(HloInstruction* operand) {
+// If the root of `w` is a static concatenate with an operand that holds the
+// whole window, makes that operand the root of `w` and returns true.
+static bool PeelConcatenate(PermuteWindow& w) {
+  if (w.root->opcode() != HloOpcode::kConcatenate ||
+      w.root->shape().is_dynamic()) {
+    return false;
+  }
+  const int64_t dim = w.root->concatenate_dimension();
+  int64_t offset = 0;
+  for (HloInstruction* operand : w.root->mutable_operands()) {
+    if (operand->shape().is_dynamic()) {
+      return false;
+    }
+    const int64_t size = operand->shape().dimensions(dim);
+    if (w.starts[dim] >= offset && w.limits[dim] <= offset + size) {
+      w.starts[dim] -= offset;
+      w.limits[dim] -= offset;
+      w.root = operand;
+      return true;
+    }
+    offset += size;
+  }
+  return false;
+}
+
+// Returns the window of its root that `operand` reads through unit-stride
+// slices and, if `resolve_concatenate`, through concatenates.
+static PermuteWindow ResolveWindow(HloInstruction* operand,
+                                   bool resolve_concatenate = false) {
   PermuteWindow w;
   w.root = operand;
   w.starts.assign(operand->shape().dimensions().size(), 0);
   w.limits.assign(operand->shape().dimensions().begin(),
                   operand->shape().dimensions().end());
-  while (w.root->opcode() == HloOpcode::kSlice &&
-         absl::c_all_of(w.root->slice_strides(),
-                        [](int64_t s) { return s == 1; })) {
-    for (int64_t i = 0; i < w.rank(); ++i) {
-      w.starts[i] += w.root->slice_starts()[i];
-      w.limits[i] += w.root->slice_starts()[i];
+  do {
+    while (w.root->opcode() == HloOpcode::kSlice &&
+           absl::c_all_of(w.root->slice_strides(),
+                          [](int64_t s) { return s == 1; })) {
+      for (int64_t i = 0; i < w.rank(); ++i) {
+        w.starts[i] += w.root->slice_starts()[i];
+        w.limits[i] += w.root->slice_starts()[i];
+      }
+      w.root = w.root->mutable_operand(0);
     }
-    w.root = w.root->mutable_operand(0);
-  }
+  } while (resolve_concatenate && PeelConcatenate(w));
   return w;
 }
 
@@ -367,6 +397,9 @@ absl::StatusOr<bool> CollectivePermuteCSE::RunImpl(
     const absl::flat_hash_set<absl::string_view>& execution_threads) {
   bool changed = false;
 
+  const bool enable_enzyme_comms_opt =
+      module->config().debug_options().xla_enable_enzyme_comms_opt();
+
   for (HloComputation* computation : module->computations(execution_threads)) {
     if (computation->IsFusionComputation()) {
       continue;
@@ -401,6 +434,11 @@ absl::StatusOr<bool> CollectivePermuteCSE::RunImpl(
         auto b_pairs = b->source_target_pairs();
         absl::c_sort(b_pairs);
 
+        // With a channel id the pairs name partitions, without one they name
+        // replicas: such permutes do not move the same data.
+        if (a->channel_id().has_value() != b->channel_id().has_value()) {
+          continue;
+        }
         if (a_pairs != b_pairs) {
           continue;
         }
@@ -449,10 +487,22 @@ absl::StatusOr<bool> CollectivePermuteCSE::RunImpl(
         // are sent by one permute of their union, which moves no element
         // that neither of them moved.
         bool is_window_cse = false;
+        // Whether the windows were resolved through concatenates.
+        bool peeled_concat = false;
         PermuteWindow window_large, window_small;
         if (!large && !small && IsPlainPermute(a) && IsPlainPermute(b)) {
           PermuteWindow wa = ResolveWindow(a->mutable_operand(0));
           PermuteWindow wb = ResolveWindow(b->mutable_operand(0));
+          if (enable_enzyme_comms_opt && wa.root != wb.root) {
+            // The windows may still be windows of one array behind
+            // concatenates. Their union is not formed: it would add a user to
+            // an operand of a concatenate and extend its live range.
+            wa = ResolveWindow(a->mutable_operand(0),
+                               /*resolve_concatenate=*/true);
+            wb = ResolveWindow(b->mutable_operand(0),
+                               /*resolve_concatenate=*/true);
+            peeled_concat = true;
+          }
           if (wa.root == wb.root && wa.root->shape().IsArray()) {
             if (Contains(wa, wb)) {
               large = a;
@@ -466,7 +516,8 @@ absl::StatusOr<bool> CollectivePermuteCSE::RunImpl(
               window_large = wb;
               window_small = wa;
               is_window_cse = true;
-            } else if (std::optional<int64_t> dim = UnionDim(wa, wb)) {
+            } else if (std::optional<int64_t> dim =
+                           !peeled_concat ? UnionDim(wa, wb) : std::nullopt) {
               PermuteWindow wu = wa;
               wu.starts[*dim] = std::min(wa.starts[*dim], wb.starts[*dim]);
               wu.limits[*dim] = std::max(wa.limits[*dim], wb.limits[*dim]);
@@ -551,10 +602,18 @@ absl::StatusOr<bool> CollectivePermuteCSE::RunImpl(
         }
 
         if (large && small) {
-          if (!reachability) {
+          // A concatenate that was looked through may read `small`: `large`
+          // then depends on `small`, and replacing `small` with a slice of
+          // `large` would form a cycle. The map is rebuilt for this check
+          // because it does not record the rewrites made since it was built.
+          if (!reachability || peeled_concat) {
             reachability = HloReachabilityMap::Build(computation);
           }
           CHECK(reachability != nullptr);
+          if (peeled_concat &&
+              reachability->IsReachable(small, large->operand(0))) {
+            continue;
+          }
           ABSL_RETURN_IF_ERROR(
               RemoveControlDependencies(small, large, reachability.get()));
 
@@ -594,7 +653,11 @@ absl::StatusOr<bool> CollectivePermuteCSE::RunImpl(
           // is, replacing the outputs that used small. We might affect memory
           // size if large is delayed. Replacement handles dependencies.
           ABSL_RETURN_IF_ERROR(small->ReplaceAllUsesWith(replacement));
-          reachability->Replace(small, replacement);
+          if (peeled_concat) {
+            reachability.reset();
+          } else {
+            reachability->Replace(small, replacement);
+          }
           if (small->user_count() == 0) {
             ABSL_RETURN_IF_ERROR(computation->RemoveInstruction(small));
           }
@@ -612,7 +675,7 @@ absl::StatusOr<bool> CollectivePermuteCSE::RunImpl(
       }
     }
 
-    if (module->config().debug_options().xla_enable_enzyme_comms_opt()) {
+    if (enable_enzyme_comms_opt) {
       PairedRootCache paired_root_cache;
       for (size_t i = 0; i < permutes.size(); ++i) {
         HloInstruction* a = permutes[i];
@@ -634,7 +697,8 @@ absl::StatusOr<bool> CollectivePermuteCSE::RunImpl(
           }
           auto b_pairs = b->source_target_pairs();
           absl::c_sort(b_pairs);
-          if (a_pairs != b_pairs) {
+          if (a_pairs != b_pairs ||
+              a->channel_id().has_value() != b->channel_id().has_value()) {
             continue;
           }
           PermuteWindow wb = ResolveWindow(b->mutable_operand(0));
