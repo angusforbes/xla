@@ -7352,6 +7352,24 @@ class NarrowBoundaryLocalizer {
         IsIdentityPermutation(dims)) {
       return Localize(operand);
     }
+    // A constant broadcast along dimensions that are not partitioned in
+    // `local_sharding_` (such as narrow dimensions held whole on the update
+    // shard) has the same slice on every shard, so it can be broadcast
+    // directly to `local_shape`.
+    if (operand->opcode() == HloOpcode::kConstant &&
+        operand->control_predecessors().empty() &&
+        operand->control_successors().empty()) {
+      for (int64_t d : dims) {
+        if (IsPartitioned(d)) {
+          return nullptr;
+        }
+      }
+      HloInstruction* local_const =
+          visitor_.builder()->AddInstruction(operand->Clone());
+      local_const->clear_sharding();
+      return visitor_.builder()->AddInstruction(
+          HloInstruction::CreateBroadcast(local_shape, local_const, dims));
+    }
     // Degenerate broadcast lowered as broadcast(reshape(source)), where the
     // reshape drops only size-1 dimensions that are not partitioned in
     // `local_sharding_` and keeps the remaining dimensions in order. Localizing

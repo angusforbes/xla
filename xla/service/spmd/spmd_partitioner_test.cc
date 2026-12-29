@@ -32279,6 +32279,77 @@ ENTRY e {
   }
 }
 
+TEST_P(SpmdPartitioningTest,
+       NarrowBoundaryLocalizerLocalizesBroadcastOfUnpartitionedConstant) {
+  // Single-shard DUS update selecting with a constant broadcast along the
+  // narrow (unpartitioned in `local_sharding_`) dimension: zero communication
+  // when `enable_enzyme_opt` is enabled.
+  {
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule m
+ENTRY e {
+  %p0 = f32[4,16,8] parameter(0), sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  %p1 = f32[4,16,8] parameter(1), sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  %base = f32[4,16,8] parameter(2), sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  %c0 = s32[] constant(0), sharding={replicated}
+  %mask_c = pred[3] constant({false, false, true}), sharding={replicated}
+  %mask = pred[4,3,8] broadcast(%mask_c), dimensions={1}, sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  %sl0 = f32[4,3,8] slice(%p0), slice={[0:4], [0:3], [0:8]}, sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  %sl1 = f32[4,3,8] slice(%p1), slice={[0:4], [0:3], [0:8]}, sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  %sel = f32[4,3,8] select(%mask, %sl0, %sl1), sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  ROOT %dus = f32[4,16,8] dynamic-update-slice(%base, %sel, %c0, %c0, %c0),
+    sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+}
+)hlo";
+    ASSERT_OK_AND_ASSIGN(auto module,
+                         PartitionAndCheckValues(kHlo, /*num_devices=*/4,
+                                                 /*reference_module=*/"",
+                                                 /*enable_enzyme_opt=*/true));
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllReduce), 0);
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllGather), 0);
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllToAll), 0);
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kCollectivePermute),
+              0);
+
+    ASSERT_OK_AND_ASSIGN(
+        auto default_module,
+        PartitionComputation(kHlo, /*num_devices=*/4, SpmdPartitionerOptions(),
+                             /*enable_enzyme_opt=*/false));
+    EXPECT_GE(
+        NumOfInstructions(default_module.get(), HloOpcode::kCollectivePermute) +
+            NumOfInstructions(default_module.get(), HloOpcode::kAllGather) +
+            NumOfInstructions(default_module.get(), HloOpcode::kAllToAll),
+        1);
+  }
+  // When a broadcast dimension of the constant is still partitioned in
+  // `local_sharding_`, localization must decline so each shard receives its
+  // own slice of the constant.
+  {
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule m
+ENTRY e {
+  %p0 = f32[4,16,8] parameter(0), sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  %p1 = f32[4,16,8] parameter(1), sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  %base = f32[4,16,8] parameter(2), sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  %c0 = s32[] constant(0), sharding={replicated}
+  %mask_c = pred[8] constant({true, false, false, true, false, true, true, false}), sharding={replicated}
+  %mask = pred[4,3,8] broadcast(%mask_c), dimensions={2}, sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  %sl0 = f32[4,3,8] slice(%p0), slice={[0:4], [0:3], [0:8]}, sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  %sl1 = f32[4,3,8] slice(%p1), slice={[0:4], [0:3], [0:8]}, sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  %sel = f32[4,3,8] select(%mask, %sl0, %sl1), sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  ROOT %dus = f32[4,16,8] dynamic-update-slice(%base, %sel, %c0, %c0, %c0),
+    sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+}
+)hlo";
+    ASSERT_OK_AND_ASSIGN(auto module,
+                         PartitionAndCheckValues(kHlo, /*num_devices=*/4,
+                                                 /*reference_module=*/"",
+                                                 /*enable_enzyme_opt=*/true));
+    EXPECT_GE(NumOfInstructions(module.get(), HloOpcode::kCollectivePermute),
+              1);
+  }
+}
+
 }  // namespace
 }  // namespace spmd
 }  // namespace xla
