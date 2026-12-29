@@ -259,11 +259,75 @@ using PairedRootCache =
     absl::flat_hash_map<std::pair<const HloInstruction*, const HloInstruction*>,
                         bool>;
 
-// Returns true if `a` and `b` are paired (hi, lo) operands produced by 64-bit
-// decomposition (X64SplitLow/X64SplitHigh, adjacent tuple elements, TwoSum
-// outputs, or identical structural operations over paired inputs).
+static const HloInstruction* StripCopies(const HloInstruction* inst) {
+  while (inst != nullptr && inst->opcode() == HloOpcode::kCopy) {
+    inst = inst->operand(0);
+  }
+  return inst;
+}
+
+static bool AreEquivalentOperands(const HloInstruction* a,
+                                  const HloInstruction* b) {
+  a = StripCopies(a);
+  b = StripCopies(b);
+  if (a == b) {
+    return true;
+  }
+  return a != nullptr && b != nullptr && a->opcode() == HloOpcode::kConstant &&
+         b->opcode() == HloOpcode::kConstant && a->Identical(*b);
+}
+
 static bool ArePairedRoots(const HloInstruction* a, const HloInstruction* b,
-                           PairedRootCache* cache, int depth = 0) {
+                           PairedRootCache* cache, int depth = 0);
+
+static bool ArePairedOperandLists(const HloInstruction* a,
+                                  const HloInstruction* b,
+                                  PairedRootCache* cache, int depth) {
+  bool any_paired = false;
+  for (int64_t k = 0; k < a->operand_count(); ++k) {
+    if (AreEquivalentOperands(a->operand(k), b->operand(k))) {
+      continue;
+    }
+    if (ArePairedRoots(a->operand(k), b->operand(k), cache, depth + 1)) {
+      any_paired = true;
+      continue;
+    }
+    return false;
+  }
+  return any_paired;
+}
+
+static bool IsPureBounded(const HloComputation* root,
+                          int64_t max_instructions) {
+  std::vector<const HloComputation*> worklist = {root};
+  absl::flat_hash_set<const HloComputation*> visited = {root};
+  int64_t total_instructions = 0;
+  while (!worklist.empty()) {
+    const HloComputation* comp = worklist.back();
+    worklist.pop_back();
+    total_instructions += comp->instruction_count();
+    if (total_instructions > max_instructions) {
+      return false;
+    }
+    for (const HloInstruction* inst : comp->instructions()) {
+      if (inst->HasSideEffectNoRecurse()) {
+        return false;
+      }
+      for (const HloComputation* sub : inst->called_computations()) {
+        if (visited.insert(sub).second) {
+          worklist.push_back(sub);
+        }
+      }
+    }
+  }
+  return true;
+}
+
+// Returns true if `a` and `b` are paired operands (such as (hi, lo) pairs from
+// 64-bit decomposition via X64SplitLow/X64SplitHigh or TwoSum, adjacent tuple
+// elements, or identical operations over paired inputs).
+static bool ArePairedRoots(const HloInstruction* a, const HloInstruction* b,
+                           PairedRootCache* cache, int depth) {
   if (a == b || a == nullptr || b == nullptr || depth > 16 ||
       !a->shape().IsArray() || !b->shape().IsArray() ||
       !ShapeUtil::Compatible(a->shape(), b->shape())) {
@@ -304,6 +368,23 @@ static bool ArePairedRoots(const HloInstruction* a, const HloInstruction* b,
     absl::c_sort(pb);
     res = pa == pb &&
           ArePairedRoots(a->operand(0), b->operand(0), cache, depth + 1);
+  } else if (a->opcode() == HloOpcode::kCall &&
+             b->opcode() == HloOpcode::kCall &&
+             a->operand_count() == b->operand_count() &&
+             a->operand_count() > 0) {
+    const HloComputation* ca = a->to_apply();
+    const HloComputation* cb = b->to_apply();
+    constexpr int64_t kMaxCallInstructions = 128;
+    bool eligible =
+        ca == cb || (ca->instruction_count() == cb->instruction_count() &&
+                     ca->instruction_count() <= kMaxCallInstructions);
+    bool same_callee =
+        eligible && IsPureBounded(ca, kMaxCallInstructions) &&
+        (ca == cb || (IsPureBounded(cb, kMaxCallInstructions) &&
+                      ca->Equal(*cb, /*is_layout_sensitive=*/false)));
+    if (same_callee) {
+      res = ArePairedOperandLists(a, b, cache, depth);
+    }
   } else if (a->SameOp(*b) && a->operand_count() == b->operand_count()) {
     switch (a->opcode()) {
       case HloOpcode::kCopy:
@@ -315,8 +396,15 @@ static bool ArePairedRoots(const HloInstruction* a, const HloInstruction* b,
       case HloOpcode::kSlice:
         res = ArePairedRoots(a->operand(0), b->operand(0), cache, depth + 1);
         break;
+      case HloOpcode::kAdd:
+      case HloOpcode::kSubtract:
+      case HloOpcode::kMultiply:
+      case HloOpcode::kDivide:
+        res = ArePairedRoots(a->operand(0), b->operand(0), cache, depth + 1) ||
+              ArePairedRoots(a->operand(1), b->operand(1), cache, depth + 1);
+        break;
       case HloOpcode::kPad:
-        res = a->operand(1) == b->operand(1) &&
+        res = AreEquivalentOperands(a->operand(1), b->operand(1)) &&
               ArePairedRoots(a->operand(0), b->operand(0), cache, depth + 1);
         break;
       case HloOpcode::kDynamicSlice: {
@@ -344,16 +432,9 @@ static bool ArePairedRoots(const HloInstruction* a, const HloInstruction* b,
                ArePairedRoots(a->operand(1), b->operand(1), cache, depth + 1));
         break;
       }
-      case HloOpcode::kConcatenate: {
-        res = a->operand_count() > 0;
-        for (int64_t k = 0; k < a->operand_count(); ++k) {
-          if (!ArePairedRoots(a->operand(k), b->operand(k), cache, depth + 1)) {
-            res = false;
-            break;
-          }
-        }
+      case HloOpcode::kConcatenate:
+        res = ArePairedOperandLists(a, b, cache, depth);
         break;
-      }
       default:
         break;
     }
