@@ -18,7 +18,6 @@ limitations under the License.
 #include <memory>
 #include <utility>
 
-#include "mlir/IR/MLIRContext.h"
 #include "tsl/platform/threadpool.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_hlo_cost_analysis.h"
@@ -56,8 +55,7 @@ HloPassPipeline FusionPipeline(
     const DebugOptions& debug_options,
     HloCostAnalysis::ShapeSizeFunction shape_size_bytes_function,
     const GpuAliasInfo* alias_info, tsl::thread::ThreadPool* thread_pool,
-    const se::DeviceDescription& gpu_device_info,
-    mlir::MLIRContext* mlir_context) {
+    const se::DeviceDescription& gpu_device_info) {
   HloPassPipeline fusion("fusion");
   // We try to split variadic ops with many parameters into several such ops
   // to avoid exceeding the parameter space.
@@ -107,7 +105,7 @@ HloPassPipeline FusionPipeline(
   // `sequential_tile_sizes` of Triton fusions consistent across CSE. Once the
   // new generic config is available, remove it and call HloCSE directly again
   // (here and below).
-  fusion.AddPass<ConfigAwareCSE>(mlir_context);
+  fusion.AddPass<ConfigAwareCSE>();
   fusion.AddPass<HloDCE>();
   if (debug_options.xla_enable_enzyme_comms_opt()) {
     // Combine independent collective-permutes before multi-output and
@@ -123,7 +121,7 @@ HloPassPipeline FusionPipeline(
       gpu_device_info, shape_size_bytes_function, thread_pool);
   // TODO(b/538986250): Replace with HloCSE once the new generic config is
   // available (see above).
-  fusion.AddPass<ConfigAwareCSE>(mlir_context);
+  fusion.AddPass<ConfigAwareCSE>();
   fusion.AddPass<HloDCE>();
 
   // Wrap remaining unfused ops into single-op fusions. All graph-level

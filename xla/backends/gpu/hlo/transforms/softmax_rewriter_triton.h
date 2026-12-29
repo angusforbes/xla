@@ -23,7 +23,6 @@ limitations under the License.
 #include "absl/container/flat_hash_set.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_indexing_performance_model.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
@@ -60,14 +59,12 @@ class SoftmaxRewriterTriton : public HloModulePass {
   explicit SoftmaxRewriterTriton(const se::DeviceDescription& device_info,
                                  HloCostAnalysis::ShapeSizeFunction shape_size,
                                  const GpuAliasInfo* alias_info,
-                                 mlir::MLIRContext* mlir_context,
                                  bool only_fuse_if_profitable,
                                  tsl::thread::ThreadPool* thread_pool = nullptr)
       : device_info_(device_info),
         shape_size_(shape_size),
         alias_info_(alias_info),
         use_cost_model_to_evaluate_fusions_(only_fuse_if_profitable),
-        mlir_context_(mlir_context),
         thread_pool_(thread_pool) {}
 
   absl::string_view name() const override { return "triton-softmax-rewriter"; }
@@ -125,7 +122,6 @@ class SoftmaxRewriterTriton : public HloModulePass {
   const HloCostAnalysis::ShapeSizeFunction shape_size_;
   const GpuAliasInfo* alias_info_;
   bool use_cost_model_to_evaluate_fusions_;
-  mlir::MLIRContext* mlir_context_;
   tsl::thread::ThreadPool* thread_pool_ = nullptr;
 };
 

@@ -626,7 +626,6 @@ xla_cc_test(
         "//xla:util",
         "//xla:xla_proto_cc",
         "//xla/backends/gpu/runtime:gpu_constants",
-        "//xla/codegen/emitters:symbolic_expr_context_mlir",
         "//xla/codegen/xtile:block_level_parameters",
         "//xla/hlo/analysis/indexing:symbolic_map",
         "//xla/hlo/analysis/tiling:tile",
@@ -657,7 +656,6 @@ xla_cc_test(
         "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest",
         "@llvm-project//llvm:Support",
-        "@llvm-project//mlir:IR",
         "@tsl//tsl/platform:path",
     ],
 )

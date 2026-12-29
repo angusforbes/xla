@@ -167,7 +167,6 @@ cc_library(
         "//xla/stream_executor:device_description",
         "//xla/stream_executor/cuda:cuda_compute_capability",
         "//xla/tsl/platform:env",
-        "@llvm-project//mlir:IR",
         "@tsl//tsl/platform:env",
     ],
 )
@@ -179,8 +178,6 @@ xla_cc_test(
         ":fusion_pipeline",
         "//xla:xla_proto_cc",
         "//xla/backends/gpu/hlo/analysis:alias_info",
-        "//xla/codegen/emitters:symbolic_expr_context_mlir",
-        "//xla/hlo/analysis/indexing:symbolic_map",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/pass:hlo_pass_pipeline",
         "//xla/hlo/testlib:hlo_hardware_independent_test_base",
@@ -192,7 +189,6 @@ xla_cc_test(
         "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_googletest//:gtest_main",
-        "@llvm-project//mlir:IR",
     ],
 )
 

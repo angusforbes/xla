@@ -22,7 +22,6 @@ limitations under the License.
 
 #include "absl/status/status_matchers.h"
 #include "absl/strings/string_view.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -79,10 +78,8 @@ ENTRY entry {
 })";
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(kHloText));
-  mlir::MLIRContext mlir_context;
 
-  EXPECT_THAT(ConfigAwareCSE(&mlir_context).Run(module.get()),
-              IsOkAndHolds(true));
+  EXPECT_THAT(ConfigAwareCSE().Run(module.get()), IsOkAndHolds(true));
 
   const HloInstruction* fusion =
       module->entry_computation()->root_instruction();
@@ -133,10 +130,8 @@ ENTRY entry {
 })";
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(kHloText));
-  mlir::MLIRContext mlir_context;
 
-  EXPECT_THAT(ConfigAwareCSE(&mlir_context).Run(module.get()),
-              IsOkAndHolds(false));
+  EXPECT_THAT(ConfigAwareCSE().Run(module.get()), IsOkAndHolds(false));
 
   ASSERT_OK_AND_ASSIGN(GpuBackendConfig config,
                        module->entry_computation()
@@ -189,10 +184,8 @@ ENTRY entry {
 })";
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(kHloText));
-  mlir::MLIRContext mlir_context;
 
-  EXPECT_THAT(ConfigAwareCSE(&mlir_context).Run(module.get()),
-              IsOkAndHolds(true));
+  EXPECT_THAT(ConfigAwareCSE().Run(module.get()), IsOkAndHolds(true));
 
   const HloInstruction* root = module->entry_computation()->root_instruction();
   ASSERT_OK_AND_ASSIGN(GpuBackendConfig config_a,

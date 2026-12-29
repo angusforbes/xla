@@ -16,7 +16,6 @@ limitations under the License.
 #ifndef XLA_BACKENDS_GPU_HLO_TRANSFORMS_FUSION_FUSION_PIPELINE_H_
 #define XLA_BACKENDS_GPU_HLO_TRANSFORMS_FUSION_FUSION_PIPELINE_H_
 
-#include "mlir/IR/MLIRContext.h"
 #include "tsl/platform/threadpool.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_indexing_performance_model.h"
@@ -34,8 +33,7 @@ HloPassPipeline FusionPipeline(
     const DebugOptions& debug_options,
     HloCostAnalysis::ShapeSizeFunction shape_size_bytes_function,
     const GpuAliasInfo* alias_info, tsl::thread::ThreadPool* thread_pool,
-    const se::DeviceDescription& gpu_device_info,
-    mlir::MLIRContext* mlir_context);
+    const se::DeviceDescription& gpu_device_info);
 
 }  // namespace gpu
 }  // namespace xla
