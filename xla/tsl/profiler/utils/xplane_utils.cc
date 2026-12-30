@@ -448,16 +448,29 @@ void MergeLine(XLine* from_line, XLine* to_line, const MetadataIdMap& event_map,
   // Align timestamps
   const int64_t to_start = to_line->timestamp_ns();
   const int64_t from_start = from_line->timestamp_ns();
+  int64_t to_duration_ps = to_line->duration_ps();
+  int64_t from_duration_ps = from_line->duration_ps();
+  constexpr int64_t kMaxDurationPs = std::numeric_limits<int64_t>::max();
   if (from_start < to_start) {
     int64_t offset_ps = (to_start - from_start) * 1000;
     for (XEvent& event : *to_line->mutable_events()) {
       event.set_offset_ps(event.offset_ps() + offset_ps);
+    }
+    if (to_duration_ps > 0) {
+      to_duration_ps = offset_ps >= kMaxDurationPs - to_duration_ps
+                           ? kMaxDurationPs
+                           : to_duration_ps + offset_ps;
     }
     to_line->set_timestamp_ns(from_start);
   } else if (from_start > to_start) {
     int64_t offset_ps = (from_start - to_start) * 1000;
     for (XEvent& event : *from_line->mutable_events()) {
       event.set_offset_ps(event.offset_ps() + offset_ps);
+    }
+    if (from_duration_ps > 0) {
+      from_duration_ps = offset_ps >= kMaxDurationPs - from_duration_ps
+                             ? kMaxDurationPs
+                             : from_duration_ps + offset_ps;
     }
   }
 
@@ -473,8 +486,7 @@ void MergeLine(XLine* from_line, XLine* to_line, const MetadataIdMap& event_map,
       to_line->mutable_events()->AddAllocated(event);
     }
   }
-  to_line->set_duration_ps(
-      std::max(to_line->duration_ps(), from_line->duration_ps()));
+  to_line->set_duration_ps(std::max(to_duration_ps, from_duration_ps));
 
   // Events from `from_line` may start before events already in `to_line`
   // (e.g. a scope entered in an earlier chunk that is only recorded when it
@@ -860,8 +872,11 @@ int64_t GetStartTimestampNs(const XPlane& plane) {
 }
 
 bool IsEmpty(const XSpace& space) {
-  for (const auto& plane : space.planes()) {
-    for (const auto& line : plane.lines()) {
+  if (!space.errors().empty() || !space.warnings().empty()) {
+    return false;
+  }
+  for (const XPlane& plane : space.planes()) {
+    for (const XLine& line : plane.lines()) {
       if (!line.events().empty()) {
         return false;
       }

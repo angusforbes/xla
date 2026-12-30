@@ -196,7 +196,7 @@ void MergePlanes(const std::vector<const XPlane*>& src_planes,
 // timestamps. If zero line exists, return 0;
 int64_t GetStartTimestampNs(const XPlane& plane);
 
-// Returns true if there are no XEvents.
+// Returns true if there are no XEvents, errors, or warnings.
 bool IsEmpty(const XSpace& space);
 
 // Return true if grouping/step-tracking is done on the Xspace already.
