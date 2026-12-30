@@ -111,7 +111,9 @@ absl::Status CollectData(const ProfileRequest& request,
                          ProfilerSession* profiler, ProfileResponse* response) {
   response->set_empty_trace(true);
   if (profiler->IsContinuousProfilingEnabled()) {
-    ABSL_RETURN_IF_ERROR(profiler->Stop());
+    ABSL_RETURN_IF_ERROR(profiler->Status());
+    // Errors from Stop() are already recorded in the serialized trace.
+    profiler->Stop().IgnoreError();
     std::vector<tensorflow::profiler::XSpace> xspaces =
         profiler->SerializeChunks();
     VLOG(3) << "Collected " << xspaces.size() << " XSpace chunks to "
