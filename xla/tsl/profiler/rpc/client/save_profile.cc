@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/tsl/profiler/rpc/client/save_profile.h"
 
+#include <cstddef>
 #include <memory>
 #include <ostream>
 #include <sstream>
@@ -143,6 +144,45 @@ absl::Status GetOrCreateRunDir(const std::string& repository_root,
   ABSL_RETURN_IF_ERROR(Env::Default()->RecursivelyCreateDir(*run_dir));
   return absl::OkStatus();
 }
+
+bool WriteXSpaceWithinLimit(
+    const tensorflow::profiler::XSpace& xspace, size_t max_chunk_bytes,
+    riegeli::RecordWriter<riegeli::FdWriter<>>& writer) {
+  if (xspace.ByteSizeLong() <= max_chunk_bytes) {
+    return writer.WriteRecord(xspace);
+  }
+  tensorflow::profiler::XSpace metadata;
+  *metadata.mutable_hostnames() = xspace.hostnames();
+  *metadata.mutable_errors() = xspace.errors();
+  *metadata.mutable_warnings() = xspace.warnings();
+
+  for (const tensorflow::profiler::XPlane& plane : xspace.planes()) {
+    const size_t raw_plane_bytes = plane.ByteSizeLong();
+    if (raw_plane_bytes > max_chunk_bytes) {
+      metadata.add_errors(absl::StrCat(
+          "Dropped oversized XPlane '", plane.name(), "' (", raw_plane_bytes,
+          " bytes exceeds ", max_chunk_bytes, "-byte limit)."));
+      continue;
+    }
+    tensorflow::profiler::XSpace single_plane;
+    *single_plane.add_planes() = plane;
+    const size_t plane_bytes = single_plane.ByteSizeLong();
+    if (plane_bytes > max_chunk_bytes) {
+      metadata.add_errors(absl::StrCat(
+          "Dropped oversized XPlane '", plane.name(), "' (", plane_bytes,
+          " bytes exceeds ", max_chunk_bytes, "-byte limit)."));
+      continue;
+    }
+    if (!writer.WriteRecord(single_plane)) {
+      return false;
+    }
+  }
+  if (!metadata.hostnames().empty() || !metadata.errors().empty() ||
+      !metadata.warnings().empty()) {
+    return writer.WriteRecord(metadata);
+  }
+  return true;
+}
 }  // namespace
 
 std::string GetTensorBoardProfilePluginDir(const std::string& logdir) {
@@ -211,7 +251,8 @@ absl::Status SaveXSpace(const std::string& repository_root,
 absl::Status SaveXSpaceChunks(
     absl::string_view repository_root, absl::string_view run,
     absl::string_view host,
-    const std::vector<tensorflow::profiler::XSpace>& xspaces) {
+    const std::vector<tensorflow::profiler::XSpace>& xspaces,
+    size_t max_chunk_bytes) {
   if (xspaces.empty()) {
     return absl::OkStatus();
   }
@@ -263,7 +304,7 @@ absl::Status SaveXSpaceChunks(
             << (plane_names.empty()
                     ? ""
                     : absl::StrCat(" [Planes: ", plane_names, "]"));
-    if (!writer.WriteRecord(xspace)) {
+    if (!WriteXSpaceWithinLimit(xspace, max_chunk_bytes, writer)) {
       break;
     }
   }

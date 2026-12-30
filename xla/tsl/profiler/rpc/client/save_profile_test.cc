@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <gtest/gtest.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -43,6 +44,7 @@ namespace {
 using ::absl_testing::IsOk;
 using ::tensorflow::profiler::XSpace;
 using ::testing::ElementsAre;
+using ::testing::HasSubstr;
 using ::testing::Not;
 using ::tsl::proto_testing::EqualsProto;
 using ::tsl::proto_testing::ParseTextProtoOrDie;
@@ -179,6 +181,57 @@ TEST(SaveProfileTest, SaveXSpaceChunksFailurePropagation) {
   std::vector<XSpace> spaces = {space};
 
   EXPECT_THAT(SaveXSpaceChunks(invalid_dir, run, host, spaces), Not(IsOk()));
+}
+
+TEST(SaveProfileTest,
+     SaveXSpaceChunksSplitsOversizedXSpaceAndDropsOversizedPlane) {
+  std::string temp_dir = testing::TmpDir();
+  std::string run = "test_run_oversized_split";
+  std::string host = "test_host_oversized_split";
+
+  XSpace oversized;
+  oversized.add_hostnames("host1");
+  oversized.add_warnings("kept_warning");
+  auto add_plane = [&](const std::string& name, size_t payload_bytes) {
+    tensorflow::profiler::XPlane* plane = oversized.add_planes();
+    plane->set_name(name);
+    (*plane->mutable_event_metadata())[1].set_name(
+        std::string(payload_bytes, 'x'));
+  };
+  add_plane("plane_a", 260);
+  add_plane("plane_huge", 700);
+  add_plane("plane_b", 260);
+
+  ASSERT_OK(SaveXSpaceChunks(temp_dir, run, host, {oversized},
+                             /*max_chunk_bytes=*/512));
+
+  std::string file_path =
+      io::JoinPath(temp_dir, run, "test_host_oversized_split.xplane.riegeli");
+  riegeli::RecordReader<riegeli::FdReader<>> reader{
+      riegeli::FdReader<>(file_path)};
+  std::vector<std::string> plane_names;
+  std::vector<std::string> hostnames;
+  std::vector<std::string> warnings;
+  std::vector<std::string> errors;
+  XSpace record;
+  while (reader.ReadRecord(record)) {
+    for (const tensorflow::profiler::XPlane& plane : record.planes()) {
+      plane_names.push_back(plane.name());
+    }
+    hostnames.insert(hostnames.end(), record.hostnames().begin(),
+                     record.hostnames().end());
+    warnings.insert(warnings.end(), record.warnings().begin(),
+                    record.warnings().end());
+    errors.insert(errors.end(), record.errors().begin(), record.errors().end());
+    record.Clear();
+  }
+  ASSERT_OK(reader.status());
+  EXPECT_TRUE(reader.Close());
+
+  EXPECT_THAT(plane_names, ElementsAre("plane_a", "plane_b"));
+  EXPECT_THAT(hostnames, ElementsAre("host1"));
+  EXPECT_THAT(warnings, ElementsAre("kept_warning"));
+  EXPECT_THAT(errors, ElementsAre(HasSubstr("plane_huge")));
 }
 }  // namespace
 }  // namespace profiler
