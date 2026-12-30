@@ -313,12 +313,13 @@ func.func @index_cast_to_i1() -> tensor<4xi1> {
 // -----
 
 func.func @batched_index_from_elements_unsupported() -> tensor<4xi32> {
-  %c0 = arith.constant 0 : i32
   %0 = xtile.batch () sizes = [4] : () -> (tensor<4xi32>) {
   ^bb0(%iv: index):
     // expected-error@+1 {{unsupported op inside xtile.batch: tensor.from_elements}}
     %t = tensor.from_elements %iv : tensor<index>
-    xtile.yield %c0 : i32
+    %e = tensor.extract %t[] : tensor<index>
+    %i = arith.index_cast %e : index to i32
+    xtile.yield %i : i32
   }
   return %0 : tensor<4xi32>
 }
